@@ -10,16 +10,14 @@
 </head>
 <body>
 
-  <!-- Tela de PIN -->
-  <section id="lock" class="screen">
+  <!-- Tela de conversão: só aparece uma vez, se o data.json ainda estiver com o PIN antigo -->
+  <section id="lock" class="screen" hidden>
     <form id="pin-form" class="lock-card" autocomplete="off">
-      <div class="lock-icon">🔒</div>
-      <h1 id="lock-title">Hub</h1>
-      <p id="lock-sub" class="muted">Digite seu PIN</p>
-      <input id="pin" type="password" inputmode="numeric" placeholder="PIN" autofocus>
-      <input id="pin2" type="password" inputmode="numeric" placeholder="Confirme o PIN" hidden>
-      <label class="remember"><input type="checkbox" id="remember" checked> Lembrar neste dispositivo (nesta rede/IP)</label>
-      <button type="submit" id="pin-btn" class="btn primary">Entrar</button>
+      <div class="lock-icon">🔓</div>
+      <h1 id="lock-title">Remover a senha</h1>
+      <p id="lock-sub" class="muted">Seus projetos ainda estão protegidos pelo PIN antigo. Digite-o <b>uma última vez</b> para liberar o hub. Depois disso ele não será mais pedido.</p>
+      <input id="pin" type="password" placeholder="PIN antigo">
+      <button type="submit" id="pin-btn" class="btn primary">Remover senha</button>
       <p id="pin-error" class="error" role="alert"></p>
     </form>
   </section>
@@ -32,7 +30,6 @@
         <button id="btn-add" class="btn primary">+ Adicionar</button>
         <button id="btn-edit" class="btn" title="Modo edição">✏️ Editar</button>
         <button id="btn-settings" class="btn icon" title="Configurações">⚙️</button>
-        <button id="btn-lock" class="btn icon" title="Bloquear e esquecer este dispositivo">🔒</button>
       </div>
     </header>
     <div id="banner" class="banner" hidden></div>
@@ -91,12 +88,6 @@
         <label>Branch <input name="branch" placeholder="main"></label>
       </div>
       <p id="sync-status" class="muted small"></p>
-
-      <h3>Trocar PIN</h3>
-      <div class="row2">
-        <label>Novo PIN <input name="newpin" type="password" inputmode="numeric" autocomplete="new-password"></label>
-        <label>Confirmar <input name="newpin2" type="password" inputmode="numeric" autocomplete="new-password"></label>
-      </div>
 
       <div class="dialog-actions">
         <span class="spacer"></span>

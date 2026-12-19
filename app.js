@@ -1,30 +1,26 @@
 'use strict';
 
 /* ========= Configuração ========= */
-const DATA_PATH = 'data.json';      // arquivo criptografado no repositório
-const ITERATIONS = 600000;          // PBKDF2 — deixa cada tentativa de PIN lenta
+const DATA_PATH = 'data.json';      // lista de projetos no repositório (sem senha)
 const LS_CFG = 'hub.cfg';           // token + repo (só neste navegador)
-const LS_CACHE = 'hub.cache';       // cópia local do data.json criptografado
+const LS_CACHE = 'hub.cache';       // cópia local do data.json
+const LS_OLD_REMEMBER = 'hub.remember';  // chave da versão antiga com PIN (usada só para converter)
 
 const $ = (s) => document.querySelector(s);
 const te = new TextEncoder();
 const td = new TextDecoder();
 
 const state = {
-  blob: null,      // conteúdo criptografado atual
   sha: null,       // sha do arquivo no GitHub
-  key: null,       // chave AES derivada do PIN (só em memória)
-  salt: null,
-  iter: ITERATIONS,
-  data: null,      // { title, links: [{ id, name, url, desc, thumb, thumbAuto }] }
+  data: null,      // { v: 2, title, links: [{ id, name, url, desc, thumb, thumbAuto }] }
+  legacy: null,    // data.json antigo, criptografado com PIN, esperando conversão
   dirty: false,    // há alterações não enviadas ao GitHub
   editing: false,
-  lockNote: '',    // aviso na tela de PIN
   generating: new Set(),   // ids com prévia sendo gerada
   thumbFailed: new Set(),  // ids cuja prévia falhou nesta sessão
 };
 
-/* ========= Base64 / criptografia ========= */
+/* ========= Base64 ========= */
 function toB64(buf) {
   const bytes = new Uint8Array(buf);
   let s = '';
@@ -35,70 +31,35 @@ function toB64(buf) {
 }
 const fromB64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
 
-async function deriveKey(pin, salt, iterations) {
-  const base = await crypto.subtle.importKey('raw', te.encode(pin), 'PBKDF2', false, ['deriveKey']);
-  return crypto.subtle.deriveKey(
-    { name: 'PBKDF2', salt, iterations, hash: 'SHA-256' },
-    base,
-    { name: 'AES-GCM', length: 256 },
-    true,                       // exportável, para o "lembrar neste dispositivo"
-    ['encrypt', 'decrypt']
-  );
-}
-
-async function encryptData(obj) {
-  const iv = crypto.getRandomValues(new Uint8Array(12));
-  const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, state.key, te.encode(JSON.stringify(obj)));
-  return { v: 1, kdf: 'PBKDF2-SHA256', iter: state.iter, salt: toB64(state.salt), iv: toB64(iv), data: toB64(ct) };
-}
+/* ========= Conversão do formato antigo (criptografado com PIN) ========= */
+const isEncrypted = (j) => Boolean(j && j.salt && j.iv && j.data);
 
 async function decryptWith(blob, key) {
   const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: fromB64(blob.iv) }, key, fromB64(blob.data));
   return JSON.parse(td.decode(pt));
 }
 
-async function decryptBlob(blob, pin) {
-  const salt = fromB64(blob.salt);
-  const key = await deriveKey(pin, salt, blob.iter);
-  return { key, salt, iter: blob.iter, data: await decryptWith(blob, key) };
+async function decryptWithPin(blob, pin) {
+  const base = await crypto.subtle.importKey('raw', te.encode(pin), 'PBKDF2', false, ['deriveKey']);
+  const key = await crypto.subtle.deriveKey(
+    { name: 'PBKDF2', salt: fromB64(blob.salt), iterations: blob.iter, hash: 'SHA-256' },
+    base, { name: 'AES-GCM', length: 256 }, false, ['decrypt']
+  );
+  return decryptWith(blob, key);
 }
 
-/* ========= Lembrar PIN por dispositivo + IP ========= */
-const LS_REMEMBER = 'hub.remember';
-
-async function getPublicIp() {
+// Se este navegador tinha marcado "lembrar", a chave antiga já está salva: converte sem pedir o PIN
+async function decryptWithRemembered(blob) {
+  const rem = readJSON(LS_OLD_REMEMBER);
+  if (!rem || rem.salt !== blob.salt) return null;
   try {
-    const r = await fetch('https://api.ipify.org?format=json', { cache: 'no-store', signal: AbortSignal.timeout(5000) });
-    return (await r.json()).ip || null;
+    const key = await crypto.subtle.importKey('raw', fromB64(rem.key), 'AES-GCM', false, ['decrypt']);
+    return await decryptWith(blob, key);
   } catch { return null; }
 }
 
-async function rememberDevice() {
-  const ip = await getPublicIp();
-  if (!ip) { toast('Não consegui identificar seu IP — o PIN não foi lembrado.', 'err'); return; }
-  const raw = await crypto.subtle.exportKey('raw', state.key);
-  localStorage.setItem(LS_REMEMBER, JSON.stringify({ key: toB64(raw), salt: toB64(state.salt), ip }));
-}
-
-const forgetDevice = () => localStorage.removeItem(LS_REMEMBER);
-
-// Desbloqueia sozinho se este navegador já guardou a chave e o IP atual é o mesmo de quando o PIN foi digitado
-async function tryRemembered() {
-  const rem = readJSON(LS_REMEMBER);
-  if (!rem || !state.blob) return false;
-  if (rem.salt !== state.blob.salt) { forgetDevice(); return false; }   // PIN foi trocado
-  const ip = await getPublicIp();
-  if (!ip) { state.lockNote = 'Não consegui verificar seu IP — digite o PIN.'; return false; }
-  if (ip !== rem.ip) { state.lockNote = 'Você está em outra rede (IP diferente) — digite o PIN.'; return false; }
-  try {
-    const key = await crypto.subtle.importKey('raw', fromB64(rem.key), 'AES-GCM', true, ['encrypt', 'decrypt']);
-    const data = await decryptWith(state.blob, key);
-    Object.assign(state, { key, salt: fromB64(state.blob.salt), iter: state.blob.iter, data });
-    return true;
-  } catch {
-    forgetDevice();
-    return false;
-  }
+function normalizeData(d) {
+  return { v: 2, title: (d && d.title) || 'Meus Projetos', links: (d && Array.isArray(d.links)) ? d.links : [] };
 }
 
 /* ========= Config / cache local ========= */
@@ -128,7 +89,7 @@ function getCfg() {
 const canSync = (c = getCfg()) => Boolean(c.token && c.owner && c.repo);
 
 function writeCache() {
-  localStorage.setItem(LS_CACHE, JSON.stringify({ blob: state.blob, sha: state.sha, dirty: state.dirty }));
+  localStorage.setItem(LS_CACHE, JSON.stringify({ data: state.data, sha: state.sha, dirty: state.dirty }));
 }
 
 /* ========= GitHub ========= */
@@ -150,13 +111,13 @@ async function loadRemote() {
       const r = await fetch(`${apiUrl(c)}?ref=${encodeURIComponent(c.branch)}&t=${Date.now()}`, {
         headers: { ...ghHeaders(c), Accept: 'application/vnd.github.raw+json' }, cache: 'no-store',
       });
-      if (r.ok) return { blob: await r.json() };   // o sha é buscado na hora de salvar
+      if (r.ok) return { json: await r.json() };   // o sha é buscado na hora de salvar
     } catch { /* cai para o Pages */ }
   }
   // 2) Arquivo servido pelo próprio GitHub Pages
   try {
     const r = await fetch(`${DATA_PATH}?t=${Date.now()}`, { cache: 'no-store' });
-    if (r.ok) return { blob: await r.json() };
+    if (r.ok) return { json: await r.json() };
     if (r.status === 404) return { missing: true };
   } catch { /* offline */ }
   return { error: true };
@@ -180,7 +141,7 @@ async function ghError(r) {
 function putFile(c, sha, message) {
   const body = {
     message,
-    content: btoa(JSON.stringify(state.blob, null, 2)),
+    content: toB64(te.encode(JSON.stringify(state.data, null, 2))),   // UTF-8 (acentos)
     branch: c.branch,
   };
   if (sha) body.sha = sha;
@@ -218,7 +179,6 @@ async function push(message) {
 let queue = Promise.resolve();
 function persist(message) {
   queue = queue.then(async () => {
-    state.blob = await encryptData(state.data);
     state.dirty = true;
     writeCache();
     if (canSync()) await push(message);
@@ -228,30 +188,16 @@ function persist(message) {
   return queue;
 }
 
-/* ========= Tela de PIN ========= */
+/* ========= Tela de conversão (só aparece uma vez, se o data.json ainda estiver com PIN) ========= */
 const pinForm = $('#pin-form');
 const pinInput = $('#pin');
-const pin2Input = $('#pin2');
 const pinError = $('#pin-error');
 const pinBtn = $('#pin-btn');
 
-function setupMode() { return state.blob === null; }
-
-function showLock() {
+function showConvert() {
   $('#hub').hidden = true;
   $('#lock').hidden = false;
   pinBtn.disabled = false;
-  if (setupMode()) {
-    $('#lock-title').textContent = 'Criar PIN';
-    $('#lock-sub').textContent = 'Primeiro acesso: escolha um PIN (mín. 4 caracteres)';
-    pin2Input.hidden = false;
-    pinBtn.textContent = 'Criar hub';
-  } else {
-    $('#lock-title').textContent = 'Hub';
-    $('#lock-sub').textContent = state.lockNote || 'Digite seu PIN';
-    pin2Input.hidden = true;
-    pinBtn.textContent = 'Entrar';
-  }
   pinInput.focus();
 }
 
@@ -265,47 +211,31 @@ function pinFail(msg) {
 pinForm.addEventListener('submit', async (e) => {
   e.preventDefault();
   pinError.textContent = '';
-  const pin = pinInput.value;
   pinBtn.disabled = true;
+  pinBtn.textContent = 'Convertendo…';
   try {
-    if (setupMode()) {
-      if (pin.length < 4) return pinFail('O PIN precisa ter pelo menos 4 caracteres.');
-      if (pin !== pin2Input.value) return pinFail('Os PINs não conferem.');
-      state.salt = crypto.getRandomValues(new Uint8Array(16));
-      state.iter = ITERATIONS;
-      state.key = await deriveKey(pin, state.salt, state.iter);
-      state.data = { title: 'Meus Projetos', links: [] };
-      applyRemember();
-      openHub();
-      await persist('Cria hub');
-    } else {
-      pinBtn.textContent = 'Verificando…';
-      try {
-        const res = await decryptBlob(state.blob, pin);
-        Object.assign(state, res);
-        state.data.links ||= [];
-        applyRemember();
-        openHub();
-      } catch {
-        pinInput.value = '';
-        pinFail('PIN incorreto.');
-      }
-    }
+    const data = await decryptWithPin(state.legacy, pinInput.value);
+    finishConversion(data);
+  } catch {
+    pinInput.value = '';
+    pinFail('PIN incorreto.');
   } finally {
     pinBtn.disabled = false;
-    if (!setupMode()) pinBtn.textContent = 'Entrar';
+    pinBtn.textContent = 'Remover senha';
   }
 });
 
-function applyRemember() {
-  if ($('#remember').checked) rememberDevice();
-  else forgetDevice();
+function finishConversion(data) {
+  state.legacy = null;
+  state.data = normalizeData(data);
+  localStorage.removeItem(LS_OLD_REMEMBER);
+  openHub();
+  persist('Remove o PIN do hub');
 }
 
 /* ========= Hub ========= */
 function openHub() {
   pinInput.value = '';
-  pin2Input.value = '';
   $('#lock').hidden = true;
   $('#hub').hidden = false;
   state.data.links.forEach(migrateLink);
@@ -323,11 +253,6 @@ function migrateLink(l) {
     delete l.icon;
   }
 }
-
-$('#btn-lock').addEventListener('click', () => {
-  forgetDevice();
-  location.reload();
-});
 
 $('#btn-edit').addEventListener('click', () => {
   state.editing = !state.editing;
@@ -684,12 +609,6 @@ $('#btn-settings').addEventListener('click', () => {
 
 sf.addEventListener('submit', async (e) => {
   e.preventDefault();
-  const np = sf.newpin.value;
-  if (np || sf.newpin2.value) {
-    if (np.length < 4) { toast('O novo PIN precisa ter pelo menos 4 caracteres.', 'err'); return; }
-    if (np !== sf.newpin2.value) { toast('Os novos PINs não conferem.', 'err'); return; }
-  }
-
   localStorage.setItem(LS_CFG, JSON.stringify({
     token: sf.token.value.trim(),
     owner: sf.owner.value.trim(),
@@ -700,17 +619,10 @@ sf.addEventListener('submit', async (e) => {
   let changed = false;
   const title = sf.title.value.trim() || 'Meus Projetos';
   if (title !== state.data.title) { state.data.title = title; changed = true; }
-  if (np) {
-    state.salt = crypto.getRandomValues(new Uint8Array(16));
-    state.iter = ITERATIONS;
-    state.key = await deriveKey(np, state.salt, state.iter);
-    changed = true;
-    if (readJSON(LS_REMEMBER)) rememberDevice();   // mantém este dispositivo lembrado com o PIN novo
-  }
 
   setDlg.close();
   render();
-  if (changed) persist(np ? 'Troca PIN' : 'Atualiza título');
+  if (changed) persist('Atualiza título');
   else if (state.dirty && canSync()) queue = queue.then(() => push('Sincroniza hub'));
   else toast('Configurações salvas ✓', 'ok');
   updateBanner();
@@ -728,37 +640,44 @@ function toast(msg, kind = '') {
 }
 
 /* ========= Início ========= */
-async function init() {
-  if (!window.crypto || !crypto.subtle) {
-    $('#lock-sub').textContent = 'Abra o hub por HTTPS (ex.: GitHub Pages) — o navegador bloqueia a criptografia aqui.';
-    pinBtn.disabled = true;
-    return;
-  }
-  pinBtn.disabled = true;
-  $('#lock-sub').textContent = 'Carregando…';
+function showLoading(msg) {
+  $('#hub').hidden = true;
+  $('#lock').hidden = false;
+  $('#lock-title').textContent = 'Hub';
+  $('#lock-sub').textContent = msg;
+  pinForm.querySelectorAll('input, button, .remember').forEach((x) => { x.hidden = true; });
+}
 
-  const cache = readJSON(LS_CACHE);
-  if (cache && cache.dirty && cache.blob) {
-    // alterações locais ainda não enviadas têm prioridade
-    Object.assign(state, { blob: cache.blob, sha: cache.sha || null, dirty: true });
+async function init() {
+  const cache = readJSON(LS_CACHE) || {};
+  let json;
+  if (cache.dirty && (cache.data || cache.blob)) {
+    // alterações locais ainda não enviadas têm prioridade (cache.blob = formato antigo, com PIN)
+    json = cache.data || cache.blob;
+    state.dirty = true;
   } else {
     const r = await loadRemote();
-    if (r.blob) {
-      state.blob = r.blob;
-      state.sha = r.sha || null;
-      writeCache();
-    } else if (r.error && cache && cache.blob) {
-      state.blob = cache.blob;
-      state.sha = cache.sha || null;
-      toast('Sem conexão — usando a última cópia salva neste navegador.');
-    } else if (r.error) {
-      // não cai no modo "criar PIN" por falha de rede, para não sobrescrever o hub existente
-      $('#lock-sub').textContent = 'Não foi possível carregar o hub. Verifique a conexão e recarregue a página.';
+    if (r.json) json = r.json;
+    else if (r.missing) json = null;                // hub novo: começa vazio
+    else if (cache.data) { json = cache.data; toast('Sem conexão — usando a última cópia salva neste navegador.'); }
+    else {
+      // não começa vazio por falha de rede, para não sobrescrever o hub existente
+      showLoading('Não foi possível carregar o hub. Verifique a conexão e recarregue a página.');
       return;
     }
   }
-  if (await tryRemembered()) { openHub(); return; }
-  showLock();
+
+  if (isEncrypted(json)) {
+    state.legacy = json;
+    const data = await decryptWithRemembered(json);
+    if (data) finishConversion(data);
+    else showConvert();
+    return;
+  }
+
+  state.data = normalizeData(json);
+  writeCache();
+  openHub();
 }
 
 init();
